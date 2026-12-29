@@ -1,0 +1,8 @@
+# Generate the hashed password file mosquitto/config/passwd before starting compose.yaml:
+#   ./scripts/init-mosquitto-secrets.sh
+#
+# Or manually via the official eclipse-mosquitto container:
+#   podman run --rm -v ./mosquitto/config:/mosquitto/config:Z docker.io/library/eclipse-mosquitto:2.0 \
+#     mosquitto_passwd -b -c /mosquitto/config/passwd fhem "<STRONG_FHEM_PASSWORD>"
+#   podman run --rm -v ./mosquitto/config:/mosquitto/config:Z docker.io/library/eclipse-mosquitto:2.0 \
+#     mosquitto_passwd -b /mosquitto/config/passwd homepulse "<STRONG_FRONTEND_PASSWORD>"

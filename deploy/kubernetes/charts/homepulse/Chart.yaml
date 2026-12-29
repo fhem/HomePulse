@@ -1,0 +1,28 @@
+apiVersion: v2
+name: homepulse
+description: A hardened Helm chart for HomePulse — modern responsive Smart-Home dashboard for FHEM powered by MQTT over WebSockets and Eclipse Mosquitto.
+type: application
+version: 0.7.2
+appVersion: "0.7.2"
+keywords:
+  - homepulse
+  - fhem
+  - smart-home
+  - mqtt
+  - mosquitto
+  - home-automation
+  - dashboard
+  - pwa
+home: https://github.com/CoolTuxNet/HomePulse
+sources:
+  - https://git.cooltux.net/marko/HomePulse
+  - https://github.com/CoolTuxNet/HomePulse
+  - https://git.cooltux.net/marko/HelmChartSammlungs
+maintainers:
+  - name: Marko Oldenburg
+    email: development@cooltux.net
+dependencies:
+  - name: eclipse-mosquitto
+    version: "2.1.4"
+    repository: "https://git.cooltux.net/api/packages/marko/helm"
+    condition: eclipse-mosquitto.enabled

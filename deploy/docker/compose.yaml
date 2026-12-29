@@ -1,0 +1,131 @@
+# =============================================================================
+# HomePulse OCI Compose Stack (Compatible with Podman Compose & Docker Compose)
+# Services:
+#   1. mosquitto — Official eclipse-mosquitto broker (non-root, read-only rootfs)
+#   2. frontend  — HomePulse React SPA + NGINX reverse proxy (/fhem, /ws)
+# =============================================================================
+
+services:
+  mosquitto:
+    image: docker.io/library/eclipse-mosquitto:2.1.4-alpine
+    container_name: homepulse-mosquitto
+    restart: unless-stopped
+    user: "1883:1883"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,size=16m
+    ports:
+      # Expose only TCP MQTT for FHEM MQTT2_CLIENT; WebSockets (9001) stay internal
+      - "${MOSQUITTO_TCP_BIND:-127.0.0.1}:${MOSQUITTO_TCP_PORT:-1883}:1883"
+    volumes:
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      # Persistent volume stores mosquitto.db and runtime dynamic-security.json
+      - mosquitto_data:/mosquitto/data
+    networks:
+      - homepulse-net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 1883 && nc -z 127.0.0.1 9001"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  frontend:
+    image: git.cooltux.net/marko/homepulse:0.7.2
+    container_name: homepulse-frontend
+    restart: unless-stopped
+    user: "101:101"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,size=32m
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    extra_hosts:
+      - "host.containers.internal:host-gateway"
+    ports:
+      - "${HOMEPULSE_HTTP_PORT:-8080}:8080"
+    environment:
+      FHEM_UPSTREAM: "${FHEM_UPSTREAM:-host.containers.internal:8083}"
+      FHEM_UPSTREAM_SCHEME: "${FHEM_UPSTREAM_SCHEME:-}"
+      FHEM_UPSTREAM_TLS_VERIFY: "${FHEM_UPSTREAM_TLS_VERIFY:-true}"
+      FHEM_UPSTREAM_SNI: "${FHEM_UPSTREAM_SNI:-}"
+      FHEM_UPSTREAM_CA_CERT: "${FHEM_UPSTREAM_CA_CERT:-}"
+      MOSQUITTO_UPSTREAM: "${MOSQUITTO_UPSTREAM:-mosquitto:9001}"
+      MOSQUITTO_TCP_UPSTREAM: "${MOSQUITTO_TCP_UPSTREAM:-mosquitto:1883}"
+      HOMEPULSE_MQTT_TOPIC_PREFIX: "${HOMEPULSE_MQTT_TOPIC_PREFIX:-fhem}"
+      HOMEPULSE_MQTT_STATE_SET_STYLE: "${HOMEPULSE_MQTT_STATE_SET_STYLE:-bare}"
+      HOMEPULSE_CACHE_TTL_MS: "${HOMEPULSE_CACHE_TTL_MS:-3600000}"
+      HOMEPULSE_MQTT_USERNAME: "${HOMEPULSE_MQTT_USERNAME:-}"
+      HOMEPULSE_HIDDEN_ROOMS: "${HOMEPULSE_HIDDEN_ROOMS:-}"
+      HOMEPULSE_HIDDEN_DEVICES: "${HOMEPULSE_HIDDEN_DEVICES:-}"
+      HOMEPULSE_BLIND_100_MODE: "${HOMEPULSE_BLIND_100_MODE:-auto}"
+      HOMEPULSE_DEMO_MODE_ENABLED: "${HOMEPULSE_DEMO_MODE_ENABLED:-true}"
+      HOMEPULSE_SESSION_TIMEOUT_HOURS: "${HOMEPULSE_SESSION_TIMEOUT_HOURS:-168}"
+      HOMEPULSE_TOTP_REQUIRED: "${HOMEPULSE_TOTP_REQUIRED:-false}"
+      HOMEPULSE_TOTP_ISSUER: "${HOMEPULSE_TOTP_ISSUER:-HomePulse}"
+      # Optional static AES-256-GCM master key for encrypting TOTP secrets at rest in Mosquitto
+      # (or mount /run/secrets/homepulse_totp_key; auto-generated in Mosquitto keystore when empty)
+      HOMEPULSE_TOTP_ENCRYPTION_KEY: "${HOMEPULSE_TOTP_ENCRYPTION_KEY:-}"
+      # Optional server-side Mosquitto DynSec admin credentials for standard-user self-service
+      # password changes via /api/auth/change-password (never exposed to browser JS;
+      # prefer mounting /run/secrets/mosquitto_dynsec_admin in production)
+      HOMEPULSE_DYNSEC_ADMIN_USER: "${HOMEPULSE_DYNSEC_ADMIN_USER:-admin}"
+      HOMEPULSE_DYNSEC_ADMIN_PASSWORD: "${HOMEPULSE_DYNSEC_ADMIN_PASSWORD:-}"
+      # Pluggable Authentication Mode: "dynamic_security" (default) or "oidc"
+      HOMEPULSE_AUTH_MODE: "${HOMEPULSE_AUTH_MODE:-dynamic_security}"
+      HOMEPULSE_OIDC_ISSUER: "${HOMEPULSE_OIDC_ISSUER:-}"
+      HOMEPULSE_OIDC_CLIENT_ID: "${HOMEPULSE_OIDC_CLIENT_ID:-homepulse}"
+      HOMEPULSE_OIDC_REDIRECT_URI: "${HOMEPULSE_OIDC_REDIRECT_URI:-}"
+      HOMEPULSE_OIDC_SCOPES: "${HOMEPULSE_OIDC_SCOPES:-openid profile email}"
+      HOMEPULSE_OIDC_ADMIN_GROUP: "${HOMEPULSE_OIDC_ADMIN_GROUP:-Admin}"
+      HOMEPULSE_OIDC_USER_GROUP: "${HOMEPULSE_OIDC_USER_GROUP:-User}"
+      HOMEPULSE_OIDC_GROUPS_CLAIM: "${HOMEPULSE_OIDC_GROUPS_CLAIM:-groups}"
+      HOMEPULSE_OIDC_AUTH_REQUEST_URL: "${HOMEPULSE_OIDC_AUTH_REQUEST_URL:-}"
+      # Optional server-side FHEMWEB Basic Auth (or mount /run/secrets/fhem_basic_auth)
+      FHEM_BASIC_AUTH_B64: "${FHEM_BASIC_AUTH_B64:-}"
+      # Optional Audiobookshelf integration for fhempy googlecast devices
+      # (tokens remain strictly server-side; prefer mounting /run/secrets/homepulse_abs_user_tokens)
+      HOMEPULSE_ABS_ENABLED: "${HOMEPULSE_ABS_ENABLED:-false}"
+      HOMEPULSE_ABS_URL: "${HOMEPULSE_ABS_URL:-}"
+      HOMEPULSE_ABS_CAST_URL: "${HOMEPULSE_ABS_CAST_URL:-}"
+      HOMEPULSE_ABS_USER_TOKENS: "${HOMEPULSE_ABS_USER_TOKENS:-}"
+      HOMEPULSE_ABS_API_KEY: "${HOMEPULSE_ABS_API_KEY:-}"
+    # Uncomment to inject FHEMWEB Basic Auth or Audiobookshelf tokens via mounted secret files:
+    # secrets:
+    #   - fhem_basic_auth
+    #   - homepulse_abs_user_tokens
+    #   - homepulse_abs_api_key
+    networks:
+      - homepulse-net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  mosquitto_data:
+    driver: local
+
+networks:
+  homepulse-net:
+    driver: bridge
+
+# Optional mounted secret file for FHEMWEB Basic Auth (base64 of "user:password"):
+# secrets:
+#   fhem_basic_auth:
+#     file: ./secrets/fhem_basic_auth

@@ -1,0 +1,30 @@
+# =============================================================================
+# HomePulse Optional OIDC / Keycloak Compose Overlay
+# Usage:
+#   podman compose -f compose.yaml -f compose.oidc.yaml up -d
+#   # or: docker compose -f compose.yaml -f compose.oidc.yaml up -d
+#
+# Preserves all non-root, read-only rootfs, and capability-drop hardening.
+# =============================================================================
+
+services:
+  mosquitto:
+    # Use a Mosquitto image built with mosquitto-go-auth (e.g. iegomez/mosquitto-go-auth)
+    image: "${MOSQUITTO_GO_AUTH_IMAGE:-docker.io/iegomez/mosquitto-go-auth:3.0.0-mosquitto_2.0.18}"
+    volumes:
+      - ./mosquitto/config/mosquitto-oidc.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/config/go-auth.d:/mosquitto/config/go-auth.d:ro
+      - mosquitto_data:/mosquitto/data
+
+  frontend:
+    environment:
+      HOMEPULSE_AUTH_MODE: "oidc"
+      HOMEPULSE_OIDC_ISSUER: "${HOMEPULSE_OIDC_ISSUER:?Set HOMEPULSE_OIDC_ISSUER in .env}"
+      HOMEPULSE_OIDC_CLIENT_ID: "${HOMEPULSE_OIDC_CLIENT_ID:-homepulse}"
+      HOMEPULSE_OIDC_REDIRECT_URI: "${HOMEPULSE_OIDC_REDIRECT_URI:-}"
+      HOMEPULSE_OIDC_SCOPES: "${HOMEPULSE_OIDC_SCOPES:-openid profile email}"
+      HOMEPULSE_OIDC_ADMIN_GROUP: "${HOMEPULSE_OIDC_ADMIN_GROUP:-Admin}"
+      HOMEPULSE_OIDC_USER_GROUP: "${HOMEPULSE_OIDC_USER_GROUP:-User}"
+      HOMEPULSE_OIDC_GROUPS_CLAIM: "${HOMEPULSE_OIDC_GROUPS_CLAIM:-groups}"
+      # Optional reverse-proxy JWT verification endpoint (e.g. http://oauth2-proxy:4180/oauth2/auth)
+      HOMEPULSE_OIDC_AUTH_REQUEST_URL: "${HOMEPULSE_OIDC_AUTH_REQUEST_URL:-}"

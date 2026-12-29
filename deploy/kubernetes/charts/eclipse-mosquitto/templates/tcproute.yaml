@@ -1,0 +1,33 @@
+{{- if .Values.tcpRoute.enabled -}}
+{{- $fullName := include "eclipse-mosquitto.fullname" . -}}
+{{- $mqttPort := .Values.service.mqttPort | default 1883 -}}
+apiVersion: {{ .Values.tcpRoute.apiVersion | default "gateway.networking.k8s.io/v1alpha2" }}
+kind: TCPRoute
+metadata:
+  name: {{ $fullName }}
+  labels:
+    {{- include "eclipse-mosquitto.labels" . | nindent 4 }}
+  {{- with .Values.tcpRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.tcpRoute.parentRefs }}
+  parentRefs:
+    {{- toYaml .Values.tcpRoute.parentRefs | nindent 4 }}
+  {{- else if .Values.gateway.enabled }}
+  parentRefs:
+    - name: {{ $fullName }}
+  {{- end }}
+  rules:
+    {{- if .Values.tcpRoute.rules }}
+    {{- toYaml .Values.tcpRoute.rules | nindent 4 }}
+    {{- else }}
+    - backendRefs:
+        - group: ''
+          kind: Service
+          name: {{ $fullName }}
+          port: {{ $mqttPort }}
+          weight: 1
+    {{- end }}
+{{- end }}

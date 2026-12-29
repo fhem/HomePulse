@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "homepulse.fullname" . }}-config
+  labels:
+    {{- include "homepulse.labels" . | nindent 4 }}
+  {{- with .Values.configMapAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{- $env := .Values.env | default dict }}
+  {{- $hasFhemCa := include "homepulse.hasFhemCa" . }}
+  {{- $mosqUpstream := include "homepulse.mosquittoUpstream" . }}
+  {{- $mosqTcpUpstream := include "homepulse.mosquittoTcpUpstream" . }}
+  {{- range $key, $val := $env }}
+  {{- if and (ne $key "MOSQUITTO_UPSTREAM") (ne $key "MOSQUITTO_TCP_UPSTREAM") (ne $key "FHEM_UPSTREAM_CA_CERT") }}
+  {{- if and (ne (toString $val) "") (not (kindIs "invalid" $val)) }}
+  {{ $key }}: {{ $val | toString | quote }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  MOSQUITTO_UPSTREAM: {{ $mosqUpstream | quote }}
+  MOSQUITTO_TCP_UPSTREAM: {{ $mosqTcpUpstream | quote }}
+  {{- if $env.FHEM_UPSTREAM_CA_CERT }}
+  FHEM_UPSTREAM_CA_CERT: {{ $env.FHEM_UPSTREAM_CA_CERT | quote }}
+  {{- else if $hasFhemCa }}
+  FHEM_UPSTREAM_CA_CERT: "/etc/homepulse/tls/ca.crt"
+  {{- end }}

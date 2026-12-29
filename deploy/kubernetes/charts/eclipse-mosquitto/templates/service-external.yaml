@@ -1,0 +1,40 @@
+{{- if .Values.externalService.enabled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "eclipse-mosquitto.fullname" . }}-external
+  labels:
+    {{- include "eclipse-mosquitto.labels" . | nindent 4 }}
+  {{- with .Values.externalService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.externalService.type | default "LoadBalancer" }}
+  {{- if and (eq (.Values.externalService.type | default "LoadBalancer") "LoadBalancer") (hasKey .Values.externalService "allocateLoadBalancerNodePorts") (not (kindIs "invalid" .Values.externalService.allocateLoadBalancerNodePorts)) (ne (toString .Values.externalService.allocateLoadBalancerNodePorts) "") }}
+  allocateLoadBalancerNodePorts: {{ .Values.externalService.allocateLoadBalancerNodePorts }}
+  {{- end }}
+  {{- if and (eq (.Values.externalService.type | default "LoadBalancer") "LoadBalancer") .Values.externalService.loadBalancerIP }}
+  loadBalancerIP: {{ .Values.externalService.loadBalancerIP | quote }}
+  {{- end }}
+  {{- if and (eq (.Values.externalService.type | default "LoadBalancer") "LoadBalancer") .Values.externalService.loadBalancerClass }}
+  loadBalancerClass: {{ .Values.externalService.loadBalancerClass | quote }}
+  {{- end }}
+  {{- if and (eq (.Values.externalService.type | default "LoadBalancer") "LoadBalancer") .Values.externalService.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml .Values.externalService.loadBalancerSourceRanges | nindent 4 }}
+  {{- end }}
+  {{- if and (or (eq (.Values.externalService.type | default "LoadBalancer") "NodePort") (eq (.Values.externalService.type | default "LoadBalancer") "LoadBalancer")) .Values.externalService.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ .Values.externalService.externalTrafficPolicy }}
+  {{- end }}
+  ports:
+    - port: {{ .Values.externalService.mqttPort | default 1883 }}
+      targetPort: mqtt
+      protocol: TCP
+      name: mqtt
+      {{- if and (or (eq (.Values.externalService.type | default "LoadBalancer") "NodePort") (eq (.Values.externalService.type | default "LoadBalancer") "LoadBalancer")) .Values.externalService.nodePort }}
+      nodePort: {{ .Values.externalService.nodePort }}
+      {{- end }}
+  selector:
+    {{- include "eclipse-mosquitto.selectorLabels" . | nindent 4 }}
+{{- end }}

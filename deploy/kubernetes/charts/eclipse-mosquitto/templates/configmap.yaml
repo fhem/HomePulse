@@ -1,0 +1,200 @@
+{{- $authMode := lower (.Values.authMode | default "dynamic_security") -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "eclipse-mosquitto.fullname" . }}-config
+  labels:
+    {{- include "eclipse-mosquitto.labels" . | nindent 4 }}
+  {{- with .Values.configMapAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  mosquitto.conf: |
+    # =============================================================================
+    # Eclipse Mosquitto 2.x Configuration (Managed by Helm)
+    # Auth Mode: {{ $authMode }}
+    # =============================================================================
+    per_listener_settings {{ ternary "true" "false" .Values.config.perListenerSettings }}
+    allow_anonymous {{ ternary "true" "false" .Values.config.allowAnonymous }}
+
+    {{- if eq $authMode "oidc" }}
+    auth_plugin {{ .Values.oidcGoAuth.pluginPath }}
+    include_dir {{ .Values.oidcGoAuth.includeDir }}
+    {{- else }}
+    plugin {{ .Values.dynamicSecurity.pluginPath }}
+    plugin_opt_config_file {{ .Values.dynamicSecurity.configFile }}
+    {{- end }}
+
+    persistence {{ ternary "true" "false" .Values.config.persistence }}
+    persistence_location /mosquitto/data/
+    autosave_interval {{ .Values.config.autosaveInterval | default 300 }}
+
+    log_dest stdout
+    {{- range .Values.config.logTypes }}
+    log_type {{ . }}
+    {{- end }}
+    log_timestamp {{ ternary "true" "false" .Values.config.logTimestamp }}
+    {{- if .Values.config.logTimestampFormat }}
+    log_timestamp_format {{ .Values.config.logTimestampFormat }}
+    {{- end }}
+
+    # Listener 1: Native MQTT over TCP (FHEM MQTT2_CLIENT)
+    listener {{ .Values.config.mqttPort | default 1883 }} 0.0.0.0
+    protocol mqtt
+
+    # Listener 2: MQTT over WebSockets (HomePulse NGINX /ws reverse proxy)
+    listener {{ .Values.config.websocketPort | default 9001 }} 0.0.0.0
+    protocol websockets
+    {{- with .Values.config.extraConfig }}
+
+    # Extra custom configuration
+    {{- . | nindent 4 }}
+    {{- end }}
+  {{- if and (ne $authMode "oidc") .Values.dynamicSecurity.init.enabled }}
+  init-dynsec.sh: |
+    #!/bin/sh
+    # =============================================================================
+    # Non-root Kubernetes InitContainer Bootstrap for Mosquitto Dynamic Security
+    # Equivalent to `scripts/init-mosquitto-secrets.sh`, adapted for Kubernetes
+    # `restricted` Pod Security Standard (UID/GID 1883:1883, read-only rootfs).
+    # =============================================================================
+    set -eu
+
+    DYNSEC_FILE="${DYNSEC_FILE:-/mosquitto/data/dynamic-security.json}"
+    TMP_DYNSEC="${DYNSEC_FILE}.tmp"
+    PRESEEDED_FILE="${PRESEEDED_DYNSEC_FILE:-}"
+    FORCE_OVERWRITE="${FORCE_OVERWRITE:-false}"
+    TOPIC_PREFIX="${TOPIC_PREFIX:-fhem}"
+    ADMIN_USER="${ADMIN_USER:-admin}"
+    ADMIN_PASS="${ADMIN_PASSWORD:-}"
+    FHEM_ENABLED="${FHEM_CLIENT_ENABLED:-true}"
+    FHEM_USER="${FHEM_USER:-fhem}"
+    FHEM_PASS="${FHEM_PASSWORD:-}"
+
+    if [ -s "$DYNSEC_FILE" ] && [ "$FORCE_OVERWRITE" != "true" ]; then
+      echo "[init-dynsec] Existing ${DYNSEC_FILE} detected — preserving runtime users, groups & ACLs."
+      exit 0
+    fi
+
+    if [ -s "$DYNSEC_FILE" ] && [ "$FORCE_OVERWRITE" = "true" ]; then
+      echo "[init-dynsec] FORCE_OVERWRITE=true — backing up existing ${DYNSEC_FILE} to ${DYNSEC_FILE}.bak"
+      cp "$DYNSEC_FILE" "${DYNSEC_FILE}.bak"
+      chmod 0600 "${DYNSEC_FILE}.bak"
+    fi
+
+    if [ -n "$PRESEEDED_FILE" ] && [ -s "$PRESEEDED_FILE" ]; then
+      echo "[init-dynsec] Seeding ${DYNSEC_FILE} from mounted Secret (${PRESEEDED_FILE})..."
+      cp "$PRESEEDED_FILE" "$TMP_DYNSEC"
+      chmod 0600 "$TMP_DYNSEC"
+      mv "$TMP_DYNSEC" "$DYNSEC_FILE"
+      echo "[init-dynsec] Dynamic Security store seeded successfully."
+      exit 0
+    fi
+
+    if [ -z "$ADMIN_PASS" ]; then
+      echo "Error: ADMIN_PASSWORD is empty and ${DYNSEC_FILE} does not exist yet." >&2
+      echo "Configure eclipse-mosquitto.secret.data.ADMIN_PASSWORD, eclipse-mosquitto.secret.existingSecret, or externalSecret." >&2
+      exit 1
+    fi
+
+    if [ "$FHEM_ENABLED" = "true" ] && [ -z "$FHEM_PASS" ]; then
+      echo "Error: FHEM_PASSWORD is empty while dynamicSecurity.fhemClient.enabled=true." >&2
+      echo "Configure eclipse-mosquitto.secret.data.FHEM_PASSWORD, eclipse-mosquitto.secret.existingSecret, or externalSecret." >&2
+      exit 1
+    fi
+
+    rm -f "$TMP_DYNSEC"
+
+    echo "[init-dynsec] Initializing Dynamic Security store for Admin '${ADMIN_USER}'..."
+    mosquitto_ctrl dynsec init "$TMP_DYNSEC" "$ADMIN_USER" "$ADMIN_PASS"
+    chmod 0600 "$TMP_DYNSEC"
+
+    cat > /tmp/bootstrap-mosquitto.conf <<EOF
+    persistence false
+    allow_anonymous false
+    listener 1883 127.0.0.1
+    plugin {{ .Values.dynamicSecurity.pluginPath }}
+    plugin_opt_config_file ${TMP_DYNSEC}
+    EOF
+
+    mosquitto -c /tmp/bootstrap-mosquitto.conf &
+    MOSQ_PID=$!
+    cleanup() {
+      kill "$MOSQ_PID" 2>/dev/null || true
+      wait "$MOSQ_PID" 2>/dev/null || true
+    }
+    trap cleanup EXIT INT TERM
+
+    READY=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      if nc -z 127.0.0.1 1883 >/dev/null 2>&1; then
+        READY=1
+        break
+      fi
+      sleep 1
+    done
+    if [ "$READY" -ne 1 ]; then
+      echo "Error: Temporary loopback Mosquitto broker failed to start." >&2
+      exit 1
+    fi
+
+    dynsec() {
+      mosquitto_ctrl -h 127.0.0.1 -p 1883 -u "$ADMIN_USER" -P "$ADMIN_PASS" dynsec "$@"
+    }
+
+    json_escape() {
+      printf "%s" "$1" | sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g"
+    }
+
+    # 1. Groups: Admin & User
+    dynsec createGroup Admin
+    dynsec createGroup User
+
+    # 2. Role: dynsec-admin (runtime Dynamic Security management over $CONTROL)
+    dynsec createRole dynsec-admin
+    dynsec addRoleACL dynsec-admin subscribePattern '$CONTROL/dynamic-security/#' allow 30
+    dynsec addRoleACL dynsec-admin publishClientReceive '$CONTROL/dynamic-security/#' allow 30
+    dynsec addRoleACL dynsec-admin publishClientSend '$CONTROL/dynamic-security/v1' allow 30
+
+    # 3. Role: homepulse-admin (full FHEM telemetry, control, shared config & DynSec)
+    dynsec createRole homepulse-admin
+    dynsec addRoleACL homepulse-admin subscribePattern "${TOPIC_PREFIX}/#" allow 10
+    dynsec addRoleACL homepulse-admin publishClientReceive "${TOPIC_PREFIX}/#" allow 10
+    dynsec addRoleACL homepulse-admin publishClientSend "${TOPIC_PREFIX}/+/set" allow 10
+    dynsec addRoleACL homepulse-admin publishClientSend "${TOPIC_PREFIX}/+/set/+" allow 10
+    dynsec addRoleACL homepulse-admin publishClientSend "${TOPIC_PREFIX}/_homepulse/set/#" allow 20
+    dynsec addRoleACL homepulse-admin subscribePattern '$CONTROL/dynamic-security/#' allow 30
+    dynsec addRoleACL homepulse-admin publishClientReceive '$CONTROL/dynamic-security/#' allow 30
+    dynsec addRoleACL homepulse-admin publishClientSend '$CONTROL/dynamic-security/v1' allow 30
+
+    # 4. Assign bootstrap Admin to Admin group & roles
+    dynsec addGroupClient Admin "$ADMIN_USER" 1
+    dynsec addClientRole "$ADMIN_USER" homepulse-admin 1
+    dynsec addClientRole "$ADMIN_USER" dynsec-admin 2
+
+    # 5. Optional FHEM MQTT2_CLIENT + MQTT_GENERIC_BRIDGE service account
+    if [ "$FHEM_ENABLED" = "true" ]; then
+      dynsec createRole fhem-bridge
+      dynsec addRoleACL fhem-bridge subscribePattern "${TOPIC_PREFIX}/#" allow 10
+      dynsec addRoleACL fhem-bridge publishClientReceive "${TOPIC_PREFIX}/#" allow 10
+      dynsec addRoleACL fhem-bridge publishClientSend "${TOPIC_PREFIX}/#" allow 10
+
+      FHEM_USER_ESC=$(json_escape "$FHEM_USER")
+      FHEM_PASS_ESC=$(json_escape "$FHEM_PASS")
+      mosquitto_pub -h 127.0.0.1 -p 1883 -q 1 -u "$ADMIN_USER" -P "$ADMIN_PASS" \
+        -t '$CONTROL/dynamic-security/v1' \
+        -m "{\"commands\":[{\"command\":\"createClient\",\"username\":\"${FHEM_USER_ESC}\",\"password\":\"${FHEM_PASS_ESC}\",\"roles\":[{\"rolename\":\"fhem-bridge\",\"priority\":1}]}]}"
+
+      sleep 1
+      dynsec getClient "$FHEM_USER" >/dev/null
+    fi
+
+    # 6. Graceful shutdown so Dynamic Security flushes cleanly, then atomic move
+    cleanup
+    trap - EXIT INT TERM
+
+    chmod 0600 "$TMP_DYNSEC"
+    mv "$TMP_DYNSEC" "$DYNSEC_FILE"
+    echo "[init-dynsec] Dynamic Security initialized at ${DYNSEC_FILE} (Admin: '${ADMIN_USER}', FHEM enabled: ${FHEM_ENABLED})."
+  {{- end }}

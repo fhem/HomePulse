@@ -1,0 +1,214 @@
+{{- $hasSecret := or .Values.secret.existingSecret .Values.secret.create .Values.externalSecret.enabled -}}
+{{- $hasFhemCa := include "homepulse.hasFhemCa" . -}}
+{{- $tls := .Values.fhemTls | default dict -}}
+{{- $caKey := $tls.key | default "ca.crt" -}}
+{{- $mountSecretAsFile := and .Values.secret.mountAsFile $hasSecret -}}
+{{- $mosq := index .Values "eclipse-mosquitto" | default dict -}}
+{{- $mosqEnabled := true -}}
+{{- if hasKey $mosq "enabled" -}}
+  {{- $mosqEnabled = $mosq.enabled -}}
+{{- end -}}
+{{- $envCfg := .Values.env | default dict -}}
+{{- $authHelper := .Values.authHelper | default dict -}}
+{{- $autoWireMosqAdmin := and $mosqEnabled (ne (toString $authHelper.autoWireBundledMosquitto) "false") (ne (lower (toString ($envCfg.HOMEPULSE_AUTH_MODE | default "dynamic_security"))) "oidc") (not (index (.Values.secret.data | default dict) "HOMEPULSE_DYNSEC_ADMIN_PASSWORD")) -}}
+{{- $mosqDynSec := $mosq.dynamicSecurity | default dict -}}
+{{- $mosqAdminUser := $mosqDynSec.adminUsername | default "admin" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "homepulse.fullname" . }}
+  labels:
+    {{- include "homepulse.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount | default 1 }}
+  {{- end }}
+  strategy:
+    type: {{ .Values.strategy.type | default "RollingUpdate" }}
+    {{- if and (eq (.Values.strategy.type | default "RollingUpdate") "RollingUpdate") .Values.strategy.rollingUpdate }}
+    rollingUpdate:
+      {{- toYaml .Values.strategy.rollingUpdate | nindent 6 }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "homepulse.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and .Values.secret.create (not .Values.secret.existingSecret) (not .Values.externalSecret.enabled) }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if and $tls.caCert (not $tls.existingSecret) (not $tls.existingConfigMap) }}
+        checksum/fhem-ca: {{ include (print $.Template.BasePath "/configmap-fhem-ca.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "homepulse.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "homepulse.serviceAccountName" . }}
+      {{- if .Values.hostNetwork }}
+      hostNetwork: true
+      {{- end }}
+      dnsPolicy: {{ .Values.dnsPolicy | default (ternary "ClusterFirstWithHostNet" "ClusterFirst" .Values.hostNetwork) }}
+      {{- with .Values.hostAliases }}
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.initContainers }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: homepulse
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.targetPort | default 8080 }}
+              protocol: TCP
+            {{- range .Values.service.extraPorts }}
+            {{- if .name }}
+            - name: {{ .name }}
+              containerPort: {{ if .containerPort }}{{ .containerPort }}{{ else if and .targetPort (not (kindIs "string" .targetPort)) }}{{ .targetPort }}{{ else }}{{ .port }}{{ end }}
+            {{- else }}
+            - containerPort: {{ if .containerPort }}{{ .containerPort }}{{ else if and .targetPort (not (kindIs "string" .targetPort)) }}{{ .targetPort }}{{ else }}{{ .port }}{{ end }}
+            {{- end }}
+              protocol: {{ .protocol | default "TCP" }}
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "homepulse.fullname" . }}-config
+            {{- if and $hasSecret (not .Values.secret.mountAsFile) }}
+            - secretRef:
+                name: {{ include "homepulse.secretName" . }}
+                optional: true
+            {{- end }}
+            {{- with .Values.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if or $autoWireMosqAdmin .Values.extraEnv }}
+          env:
+            {{- if $autoWireMosqAdmin }}
+            - name: HOMEPULSE_DYNSEC_ADMIN_USER
+              value: {{ $mosqAdminUser | quote }}
+            - name: HOMEPULSE_DYNSEC_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "homepulse.mosquittoSecretName" . }}
+                  key: {{ ($mosq.secret | default dict).adminPasswordKey | default "ADMIN_PASSWORD" }}
+                  optional: true
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- if .Values.startupProbe.enabled }}
+          startupProbe:
+            {{- toYaml (omit .Values.startupProbe "enabled") | nindent 12 }}
+          {{- end }}
+          {{- if .Values.livenessProbe.enabled }}
+          livenessProbe:
+            {{- toYaml (omit .Values.livenessProbe "enabled") | nindent 12 }}
+          {{- end }}
+          {{- if .Values.readinessProbe.enabled }}
+          readinessProbe:
+            {{- toYaml (omit .Values.readinessProbe "enabled") | nindent 12 }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if $mountSecretAsFile }}
+            - name: fhem-basic-auth
+              mountPath: /run/secrets/fhem_basic_auth
+              subPath: {{ .Values.secret.fileKey | default "FHEM_BASIC_AUTH_B64" }}
+              readOnly: true
+            {{- end }}
+            {{- if $hasFhemCa }}
+            - name: fhem-ca
+              mountPath: /etc/homepulse/tls/ca.crt
+              subPath: {{ $caKey }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            {{- if .Values.tmpVolume.medium }}
+            medium: {{ .Values.tmpVolume.medium | quote }}
+            {{- end }}
+            {{- if .Values.tmpVolume.sizeLimit }}
+            sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+            {{- end }}
+        {{- if $mountSecretAsFile }}
+        - name: fhem-basic-auth
+          secret:
+            secretName: {{ include "homepulse.secretName" . }}
+            optional: true
+            items:
+              - key: {{ .Values.secret.fileKey | default "FHEM_BASIC_AUTH_B64" }}
+                path: {{ .Values.secret.fileKey | default "FHEM_BASIC_AUTH_B64" }}
+        {{- end }}
+        {{- if $hasFhemCa }}
+        - name: fhem-ca
+          {{- if $tls.existingSecret }}
+          secret:
+            secretName: {{ $tls.existingSecret }}
+            items:
+              - key: {{ $caKey }}
+                path: {{ $caKey }}
+          {{- else if $tls.existingConfigMap }}
+          configMap:
+            name: {{ $tls.existingConfigMap }}
+            items:
+              - key: {{ $caKey }}
+                path: {{ $caKey }}
+          {{- else }}
+          configMap:
+            name: {{ include "homepulse.fullname" . }}-fhem-ca
+            items:
+              - key: {{ $caKey }}
+                path: {{ $caKey }}
+          {{- end }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

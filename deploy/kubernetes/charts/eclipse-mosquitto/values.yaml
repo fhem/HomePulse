@@ -1,0 +1,405 @@
+# Default values for eclipse-mosquitto Helm chart.
+# This is a YAML-formatted file.
+# Declare variables to be passed into your templates.
+
+# Enable or disable the eclipse-mosquitto chart (used when included as a subchart dependency)
+enabled: true
+
+# ------------------------------------------------------------------------------
+# Replica and Deployment Strategy
+# ------------------------------------------------------------------------------
+# Eclipse Mosquitto stores retained messages (`mosquitto.db`) and runtime Dynamic
+# Security state (`dynamic-security.json`) on a ReadWriteOnce volume. Keep
+# replicaCount at 1 and strategy.type at Recreate to prevent RWO volume attach conflicts.
+replicaCount: 1
+
+strategy:
+  type: Recreate
+
+# ------------------------------------------------------------------------------
+# Image Configuration
+# ------------------------------------------------------------------------------
+image:
+  # Official Eclipse Mosquitto image (non-Bitnami).
+  # When `authMode` is set to "oidc", override with a mosquitto-go-auth image
+  # such as "docker.io/iegomez/mosquitto-go-auth" and tag "3.0.0-mosquitto_2.0.18".
+  repository: docker.io/library/eclipse-mosquitto
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion ("2.1.4").
+  tag: ""
+
+# Image pull secrets for private registries
+imagePullSecrets: []
+
+# Overrides for Helm naming
+nameOverride: ""
+fullnameOverride: ""
+
+# ------------------------------------------------------------------------------
+# Service Account
+# ------------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+  # Disabled by default since Mosquitto does not interact with the Kubernetes API.
+  automountServiceAccountToken: false
+
+# ------------------------------------------------------------------------------
+# Pod Networking and Security Configuration (Kubernetes `restricted` PSS)
+# ------------------------------------------------------------------------------
+hostNetwork: false
+dnsPolicy: ""
+
+# Official eclipse-mosquitto runs as UID/GID 1883:1883 (`mosquitto`).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1883
+  runAsGroup: 1883
+  fsGroup: 1883
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 1883
+  runAsGroup: 1883
+  capabilities:
+    drop:
+      - ALL
+
+podAnnotations: {}
+podLabels: {}
+
+# Ephemeral /tmp volume required when readOnlyRootFilesystem is true (also used
+# by the non-root Dynamic Security bootstrap initContainer).
+tmpVolume:
+  medium: ""
+  sizeLimit: 16Mi
+
+# ------------------------------------------------------------------------------
+# Authentication Mode & Broker Configuration (`mosquitto.conf`)
+# ------------------------------------------------------------------------------
+# Pluggable authentication mode matching HomePulse:
+#   - "dynamic_security" (default): Official `mosquitto_dynamic_security.so` plugin
+#     managing users, Admin/User groups, and runtime ACLs via `$CONTROL/dynamic-security/v1`.
+#   - "oidc": External OIDC / Keycloak JWT authentication via `mosquitto-go-auth`.
+authMode: "dynamic_security"
+
+config:
+  perListenerSettings: false
+  allowAnonymous: false
+  persistence: true
+  autosaveInterval: 300
+  logTypes:
+    - error
+    - warning
+    - notice
+  logTimestamp: true
+  logTimestampFormat: "%Y-%m-%dT%H:%M:%S"
+  # Native MQTT TCP listener (used by FHEM MQTT2_CLIENT)
+  mqttPort: 1883
+  # MQTT over WebSockets listener (proxied internally by HomePulse NGINX `/ws`)
+  websocketPort: 9001
+  # Additional raw directives appended verbatim to `mosquitto.conf`
+  extraConfig: ""
+
+configMapAnnotations: {}
+
+# ------------------------------------------------------------------------------
+# Dynamic Security Bootstrap (Kubernetes equivalent of `init-mosquitto-secrets.sh`)
+# ------------------------------------------------------------------------------
+# When `authMode: "dynamic_security"` and `dynamicSecurity.init.enabled: true`, an
+# idempotent, non-root (`1883:1883`) initContainer initializes `/mosquitto/data/dynamic-security.json`
+# on first boot (if missing) with:
+#   - Groups: `Admin` and `User`
+#   - Roles:  `dynsec-admin`, `homepulse-admin`, and (optionally) `fhem-bridge`
+#   - Admin user (`adminUsername`) with password from `secret` (`ADMIN_PASSWORD`)
+#   - FHEM service user (`fhemClient.username`) with password from `secret` (`FHEM_PASSWORD`)
+# Existing `dynamic-security.json` files on the PVC are preserved across restarts/upgrades
+# so runtime users and ACLs managed in the HomePulse UI are never overwritten.
+dynamicSecurity:
+  pluginPath: "/usr/lib/mosquitto_dynamic_security.so"
+  configFile: "/mosquitto/data/dynamic-security.json"
+  # MQTT topic prefix granted to `homepulse-admin` and `fhem-bridge` roles (must match HomePulse)
+  topicPrefix: "fhem"
+  # Bootstrap Admin username
+  adminUsername: "admin"
+  # Bootstrap FHEM MQTT2_CLIENT service account
+  fhemClient:
+    enabled: true
+    username: "fhem"
+
+  init:
+    enabled: true
+    # Set to true ONLY to back up and recreate dynamic-security.json from scratch on next pod start
+    forceOverwrite: false
+    # Optional pre-seeded Kubernetes Secret containing a `dynamic-security.json` key.
+    # When set, the initContainer copies this file to `/mosquitto/data/dynamic-security.json`
+    # on first boot instead of running `mosquitto_ctrl dynsec init`.
+    existingConfigSecret: ""
+    existingConfigSecretKey: "dynamic-security.json"
+    resources:
+      limits:
+        cpu: 250m
+        memory: 128Mi
+      requests:
+        cpu: 25m
+        memory: 32Mi
+
+# ------------------------------------------------------------------------------
+# Optional OIDC / `mosquitto-go-auth` Configuration (when `authMode: "oidc"`)
+# ------------------------------------------------------------------------------
+oidcGoAuth:
+  pluginPath: "/mosquitto/go-auth.so"
+  includeDir: "/mosquitto/config/go-auth.d"
+  # Existing Secret containing `go-auth.conf` (and optional `fhem.passwd` / `fhem.acl`).
+  # If empty, files defined under `secret.oidcFiles` are rendered into the chart Secret.
+  existingSecret: ""
+
+# ------------------------------------------------------------------------------
+# Credentials Secret & External Secrets Integration
+# ------------------------------------------------------------------------------
+secret:
+  # Create a chart-managed Secret (ignored when `existingSecret` is set or `externalSecret.enabled` is true)
+  create: true
+  # Name of an existing Kubernetes Secret providing `ADMIN_PASSWORD` and `FHEM_PASSWORD`
+  existingSecret: ""
+  annotations: {}
+  # Keys inside the Secret read by the Dynamic Security bootstrap initContainer
+  adminPasswordKey: "ADMIN_PASSWORD"
+  fhemPasswordKey: "FHEM_PASSWORD"
+  data:
+    # Initial password for `dynamicSecurity.adminUsername` (required on first boot when init.enabled=true)
+    ADMIN_PASSWORD: ""
+    # Initial password for `dynamicSecurity.fhemClient.username` (required on first boot when fhemClient.enabled=true)
+    FHEM_PASSWORD: ""
+  # Optional files mounted into `/mosquitto/config/go-auth.d` when `authMode: "oidc"`
+  oidcFiles:
+    go-auth.conf: ""
+    # fhem.passwd: ""
+    # fhem.acl: ""
+
+# Optional External Secrets Operator (`ExternalSecret`) integration
+externalSecret:
+  enabled: false
+  apiVersion: "external-secrets.io/v1beta1"
+  annotations: {}
+  refreshInterval: "1h"
+  secretStoreRef:
+    name: ""
+    kind: ClusterSecretStore
+  # Target Secret name (defaults to `<fullname>-secret`; remember to set `secret.create: false`
+  # and `secret.existingSecret` to this name, or leave targetName empty to use `<fullname>-secret`)
+  targetName: ""
+  creationPolicy: Owner
+  data: []
+    # - secretKey: ADMIN_PASSWORD
+    #   remoteRef:
+    #     key: homepulse/mosquitto
+    #     property: admin_password
+    # - secretKey: FHEM_PASSWORD
+    #   remoteRef:
+    #     key: homepulse/mosquitto
+    #     property: fhem_password
+  dataFrom: []
+
+# ------------------------------------------------------------------------------
+# Persistent Storage (`/mosquitto/data` for `mosquitto.db` & `dynamic-security.json`)
+# ------------------------------------------------------------------------------
+persistence:
+  enabled: true
+  # Use an existing PersistentVolumeClaim instead of creating one
+  existingClaim: ""
+  # StorageClass name (leave empty for cluster default, or "-" to disable dynamic provisioning)
+  storageClass: ""
+  annotations: {}
+    # helm.sh/resource-policy: keep
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+
+# ------------------------------------------------------------------------------
+# Internal Service (ClusterIP — exposes both TCP 1883 and WebSockets 9001 in-cluster)
+# ------------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  mqttPort: 1883
+  websocketPort: 9001
+  allocateLoadBalancerNodePorts: true
+  loadBalancerIP: ""
+  loadBalancerClass: ""
+  loadBalancerSourceRanges: []
+  externalTrafficPolicy: ""
+  nodePorts:
+    mqtt: ""
+    websocket: ""
+  annotations: {}
+  extraPorts: []
+
+# ------------------------------------------------------------------------------
+# Optional External MQTT TCP Service (for External FHEM `MQTT2_CLIENT` on LAN)
+# ------------------------------------------------------------------------------
+# Exposes ONLY native MQTT TCP port 1883 (e.g. via MetalLB / Cilium LoadBalancer or
+# NodePort) so an external FHEM server can connect while keeping WebSockets (9001)
+# strictly internal to the Kubernetes cluster.
+externalService:
+  enabled: false
+  type: LoadBalancer
+  mqttPort: 1883
+  allocateLoadBalancerNodePorts: true
+  loadBalancerIP: ""
+  loadBalancerClass: ""
+  loadBalancerSourceRanges: []
+    # - 10.6.6.0/24
+  externalTrafficPolicy: ""
+  nodePort: ""
+  annotations: {}
+
+# ------------------------------------------------------------------------------
+# Gateway API Configuration (TCPRoute & Gateway for Native MQTT TCP)
+# ------------------------------------------------------------------------------
+# Exposes native MQTT TCP (default port 1883) through Kubernetes Gateway API while
+# keeping WebSockets (9001) private inside the cluster.
+# Note: TCPRoute requires the Gateway API experimental channel CRDs (`v1alpha2`).
+tcpRoute:
+  # Enable TCPRoute resource to expose MQTT TCP traffic via a Gateway
+  enabled: false
+
+  # API version for TCPRoute (Gateway API experimental channel)
+  apiVersion: "gateway.networking.k8s.io/v1alpha2"
+
+  # Annotations to attach to the TCPRoute
+  annotations: {}
+
+  # Gateways to which this TCPRoute attaches.
+  # If left empty and `gateway.enabled` is true, it automatically attaches to the
+  # Gateway created by this chart.
+  parentRefs: []
+    # - name: external-gateway
+    #   namespace: gateway-system
+    #   sectionName: mqtt
+    #   port: 1883
+
+  # Custom routing rules. If omitted, a default rule forwarding traffic to the
+  # internal Mosquitto Service on `service.mqttPort` (1883) is automatically generated.
+  rules: []
+    # - backendRefs:
+    #     - group: ''
+    #       kind: Service
+    #       name: "" # defaults to Mosquitto fullname
+    #       port: 1883 # defaults to service.mqttPort
+    #       weight: 1
+
+# Optional Gateway resource to create in combination with the TCPRoute
+gateway:
+  # Whether to provision a dedicated Gateway object
+  enabled: false
+
+  # Annotations to attach to the Gateway
+  annotations: {}
+
+  # GatewayClass name managing this Gateway (required if gateway.enabled is true).
+  # Common examples: "cilium", "envoy-gateway", "istio", "nginx"
+  gatewayClassName: ""
+
+  # Listeners configured on the Gateway (TCP listener for native MQTT)
+  listeners:
+    - name: mqtt
+      port: 1883
+      protocol: TCP
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: TCPRoute
+        namespaces:
+          from: Same
+
+  # Optional IP addresses or hostnames requested for the Gateway
+  addresses: []
+    # - type: IPAddress
+    #   value: 192.168.178.50
+
+# ------------------------------------------------------------------------------
+# Network Policy Configuration
+# ------------------------------------------------------------------------------
+networkPolicy:
+  enabled: true
+  annotations: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - {}
+  egress:
+    - {}
+
+# ------------------------------------------------------------------------------
+# Pod Disruption Budget Configuration
+# ------------------------------------------------------------------------------
+podDisruptionBudget:
+  enabled: false
+  annotations: {}
+  minAvailable: ""
+  maxUnavailable: ""
+  unhealthyPodEvictionPolicy: ""
+
+# ------------------------------------------------------------------------------
+# Resource Requests and Limits
+# ------------------------------------------------------------------------------
+resources:
+  limits:
+    cpu: 250m
+    memory: 128Mi
+  requests:
+    cpu: 25m
+    memory: 32Mi
+
+# ------------------------------------------------------------------------------
+# Health Checks & Probes
+# ------------------------------------------------------------------------------
+# Uses native kubelet tcpSocket probes (no shell / `nc` binary required), so both
+# Alpine-based `eclipse-mosquitto` and Debian-based `iegomez/mosquitto-go-auth`
+# images work seamlessly out-of-the-box.
+startupProbe:
+  enabled: true
+  tcpSocket:
+    port: mqtt
+  initialDelaySeconds: 2
+  periodSeconds: 2
+  timeoutSeconds: 3
+  failureThreshold: 15
+
+livenessProbe:
+  enabled: true
+  tcpSocket:
+    port: mqtt
+  initialDelaySeconds: 5
+  periodSeconds: 15
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  enabled: true
+  tcpSocket:
+    port: websocket
+  initialDelaySeconds: 3
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# ------------------------------------------------------------------------------
+# Custom Environment, Volumes & Scheduling
+# ------------------------------------------------------------------------------
+extraEnv: []
+extraEnvFrom: []
+extraVolumes: []
+extraVolumeMounts: []
+initContainers: []
+extraContainers: []
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -1,0 +1,16 @@
+{{- $tls := .Values.fhemTls | default dict -}}
+{{- if and $tls.caCert (not $tls.existingSecret) (not $tls.existingConfigMap) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "homepulse.fullname" . }}-fhem-ca
+  labels:
+    {{- include "homepulse.labels" . | nindent 4 }}
+  {{- with .Values.configMapAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{ $tls.key | default "ca.crt" }}: |
+    {{- $tls.caCert | nindent 4 }}
+{{- end }}

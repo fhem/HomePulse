@@ -1,0 +1,142 @@
+server {
+    listen 8080;
+    listen [::]:8080;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Security headers
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src ${CSP_CONNECT_SRC}; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none';" always;
+
+    # Container health endpoint
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # Runtime non-secret frontend configuration injected at startup
+    location = /config.json {
+        alias /tmp/nginx/runtime/config.json;
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+    }
+
+    # Web App Manifest for PWA installation & native tablet kiosk mode
+    location = /manifest.webmanifest {
+        default_type application/manifest+json;
+        add_header Cache-Control "no-cache" always;
+    }
+
+    # Service Worker for PWA installability — always revalidate SW updates
+    location = /sw.js {
+        default_type application/javascript;
+        add_header Cache-Control "no-cache, no-store, must-revalidate" always;
+        add_header Service-Worker-Allowed "/" always;
+    }
+
+    # Optional internal OIDC / JWT token verification subrequest (enabled when HOMEPULSE_OIDC_AUTH_REQUEST_URL is set)
+    include /tmp/nginx/conf.d/oidc-upstream.inc;
+
+    # Internal loopback auth & public-config endpoints (/api/auth/change-password, /api/public-config)
+    include /tmp/nginx/conf.d/auth-helper.inc;
+
+    # Optional Audiobookshelf authenticated proxy & Cast playback dispatch (/api/audiobookshelf/*)
+    include /tmp/nginx/conf.d/audiobookshelf.inc;
+
+    # Internal loopback-only FHEM proxy used by the Audiobookshelf Cast helper.
+    # Disables access_log so signed Cast stream URLs (?token=...) are never written to container logs.
+    location = /_internal/fhem {
+        allow 127.0.0.1;
+        allow ::1;
+        deny all;
+        access_log off;
+        include /tmp/nginx/conf.d/oidc-auth.inc;
+        proxy_pass ${FHEM_UPSTREAM_URL}/fhem;
+        proxy_http_version 1.1;
+        proxy_set_header Host ${FHEM_UPSTREAM_HOST_HEADER};
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto ${FHEM_UPSTREAM_PROTO};
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 30s;
+        include /tmp/nginx/conf.d/fhem-ssl.inc;
+        include /tmp/nginx/conf.d/fhem-auth.inc;
+    }
+
+    # -------------------------------------------------------------------------
+    # Reverse Proxy: FHEMWEB HTTP/HTTPS Discovery (?cmd=jsonlist2&XHR=1)
+    # Optional TLS settings (fhem-ssl.inc) and Basic Auth (fhem-auth.inc) are
+    # generated strictly server-side at container startup.
+    # -------------------------------------------------------------------------
+    location = /fhem {
+        include /tmp/nginx/conf.d/oidc-auth.inc;
+        proxy_pass ${FHEM_UPSTREAM_URL}/fhem;
+        proxy_http_version 1.1;
+        proxy_set_header Host ${FHEM_UPSTREAM_HOST_HEADER};
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto ${FHEM_UPSTREAM_PROTO};
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 30s;
+        include /tmp/nginx/conf.d/fhem-ssl.inc;
+        include /tmp/nginx/conf.d/fhem-auth.inc;
+    }
+
+    location ^~ /fhem/ {
+        include /tmp/nginx/conf.d/oidc-auth.inc;
+        proxy_pass ${FHEM_UPSTREAM_URL}/fhem/;
+        proxy_http_version 1.1;
+        proxy_set_header Host ${FHEM_UPSTREAM_HOST_HEADER};
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto ${FHEM_UPSTREAM_PROTO};
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 30s;
+        include /tmp/nginx/conf.d/fhem-ssl.inc;
+        include /tmp/nginx/conf.d/fhem-auth.inc;
+    }
+
+    # -------------------------------------------------------------------------
+    # Reverse Proxy: Eclipse Mosquitto MQTT over WebSockets (/ws)
+    # -------------------------------------------------------------------------
+    location /ws {
+        include /tmp/nginx/conf.d/oidc-auth.inc;
+        proxy_pass http://${MOSQUITTO_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_buffering off;
+    }
+
+    # Hashed static assets — long-term immutable caching
+    location ^~ /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable" always;
+        try_files $uri =404;
+    }
+
+    # PWA raster icons
+    location ^~ /icons/ {
+        expires 7d;
+        add_header Cache-Control "public, max-age=604800" always;
+        try_files $uri =404;
+    }
+
+    # SPA fallback
+    location / {
+        add_header Cache-Control "no-cache" always;
+        try_files $uri $uri/ /index.html;
+    }
+}

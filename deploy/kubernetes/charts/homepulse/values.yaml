@@ -1,0 +1,593 @@
+# Default values for homepulse Helm chart.
+# This is a YAML-formatted file.
+# Declare variables to be passed into your templates.
+
+# ------------------------------------------------------------------------------
+# Replica and Deployment Strategy
+# ------------------------------------------------------------------------------
+# HomePulse is a stateless unprivileged NGINX reverse-proxy + React SPA container.
+# Shared dashboard overrides, users, and ACLs are persisted centrally in Eclipse
+# Mosquitto (`homepulse/config/shared` retained MQTT state and Dynamic Security),
+# so running multiple frontend replicas with RollingUpdate is supported out-of-the-box.
+replicaCount: 1
+
+strategy:
+  # 'RollingUpdate' enables zero-downtime rollouts for the stateless frontend pods.
+  type: RollingUpdate
+  # rollingUpdate:
+  #   maxSurge: 1
+  #   maxUnavailable: 0
+
+# ------------------------------------------------------------------------------
+# Image Configuration
+# ------------------------------------------------------------------------------
+image:
+  # HomePulse OCI container image (based on nginxinc/nginx-unprivileged:1.27-alpine)
+  repository: git.cooltux.net/marko/homepulse
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+# Image pull secrets for private registries
+imagePullSecrets: []
+
+# Overrides for Helm naming
+nameOverride: ""
+fullnameOverride: ""
+
+# ------------------------------------------------------------------------------
+# Service Account
+# ------------------------------------------------------------------------------
+serviceAccount:
+  # Specifies whether a service account should be created
+  create: true
+  # Annotations to add to the service account
+  annotations: {}
+  # The name of the service account to use.
+  # If not set and create is true, a name is generated using the fullname template
+  name: ""
+  # Disabled by default since HomePulse does not interact with the Kubernetes API.
+  automountServiceAccountToken: false
+
+# ------------------------------------------------------------------------------
+# Pod Networking and Security Configuration
+# ------------------------------------------------------------------------------
+# Enable hostNetwork if required by your cluster networking setup
+hostNetwork: false
+
+# DNS policy when hostNetwork is toggled. Defaults to ClusterFirst (or ClusterFirstWithHostNet when hostNetwork is true).
+dnsPolicy: ""
+
+# Optional /etc/hosts entries injected into the HomePulse pod.
+# Useful when FHEM runs on your LAN with an internal hostname + TLS certificate
+# (so NGINX preserves the original Host header and TLS SNI without split-DNS in CoreDNS).
+hostAliases: []
+  # - ip: "10.6.6.101"
+  #   hostnames:
+  #     - "fhem-testing.tuxnet.lan"
+
+# Pod security context (applied at pod level).
+# Compatible with the Kubernetes 'restricted' Pod Security Standard.
+# The nginx-unprivileged OCI container runs as UID/GID 101:101.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 101
+  runAsGroup: 101
+  fsGroup: 101
+  seccompProfile:
+    type: RuntimeDefault
+
+# Container security context.
+# Compatible with the Kubernetes 'restricted' Pod Security Standard.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 101
+  runAsGroup: 101
+  capabilities:
+    drop:
+      - ALL
+
+# Ephemeral /tmp volume required when readOnlyRootFilesystem is true.
+# HomePulse renders runtime NGINX configs (/tmp/nginx/conf.d/*), frontend
+# runtime config (/tmp/nginx/runtime/config.json), and NGINX temp buffers here.
+tmpVolume:
+  medium: ""
+  sizeLimit: 32Mi
+
+# Annotations and labels to be added to pods
+podAnnotations: {}
+podLabels: {}
+
+# ------------------------------------------------------------------------------
+# Environment Variables (Managed via ConfigMap)
+# ------------------------------------------------------------------------------
+# All non-empty key-value pairs defined under `env` are loaded into a dedicated
+# Kubernetes ConfigMap (`<fullname>-config`) and injected via `envFrom.configMapRef`.
+# Changes automatically roll out to pods via ConfigMap checksum tracking.
+# Sensitive values (FHEM_BASIC_AUTH_B64) belong under `secret` below.
+env:
+  # Upstream FHEMWEB endpoint (`host:port`, `http://host:port`, or `https://host:port`)
+  FHEM_UPSTREAM: "fhem.local:8083"
+
+  # Explicit scheme override ("http" or "https"; auto-detected from URL or :443 when empty)
+  FHEM_UPSTREAM_SCHEME: ""
+
+  # Verify upstream FHEM TLS certificate when using HTTPS ("true" or "false")
+  FHEM_UPSTREAM_TLS_VERIFY: "true"
+
+  # Optional explicit TLS SNI and Host header override when FHEM_UPSTREAM is an IP literal
+  FHEM_UPSTREAM_SNI: ""
+
+  # Optional custom CA bundle path inside the container (auto-populated when `fhemTls` below is configured)
+  FHEM_UPSTREAM_CA_CERT: ""
+
+  # Upstream Eclipse Mosquitto WebSocket listener (`host:port`).
+  # Leave empty ("") to automatically wire to the bundled `eclipse-mosquitto` subchart
+  # Service (`<mosquitto-fullname>:9001`) when `eclipse-mosquitto.enabled` is true.
+  MOSQUITTO_UPSTREAM: ""
+
+  # Upstream Eclipse Mosquitto native TCP listener (`host:port`) used internally by
+  # the loopback `/api/auth/change-password` helper. Leave empty ("") to auto-wire
+  # to the bundled `eclipse-mosquitto` subchart Service (`<mosquitto-fullname>:1883`).
+  MOSQUITTO_TCP_UPSTREAM: ""
+
+  # Base MQTT topic prefix used by FHEM MQTT_GENERIC_BRIDGE (must match `eclipse-mosquitto.dynamicSecurity.topicPrefix`)
+  HOMEPULSE_MQTT_TOPIC_PREFIX: "fhem"
+
+  # State command payload format: "bare" (recommended) or "set_prefix"
+  HOMEPULSE_MQTT_STATE_SET_STYLE: "bare"
+
+  # Structural FHEM `jsonlist2` cache TTL in milliseconds (default: 1 hour)
+  HOMEPULSE_CACHE_TTL_MS: "3600000"
+
+  # Optional pre-filled username on the HomePulse login form
+  HOMEPULSE_MQTT_USERNAME: ""
+
+  # Optional comma-separated list of FHEM rooms hidden by default
+  HOMEPULSE_HIDDEN_ROOMS: ""
+
+  # Optional comma-separated list of FHEM device names hidden by default
+  HOMEPULSE_HIDDEN_DEVICES: ""
+
+  # Global default roller-blind 100% semantics: "auto", "100_open", or "100_closed"
+  HOMEPULSE_BLIND_100_MODE: "auto"
+
+  # Show "Interactive Demo Mode (No FHEM Required)" on the login screen ("true" default, or "false" to disable)
+  HOMEPULSE_DEMO_MODE_ENABLED: "true"
+
+  # Sliding session inactivity timeout in hours (default: 168 = 7 days; valid range 1..720)
+  HOMEPULSE_SESSION_TIMEOUT_HOURS: "168"
+
+  # Enforce 2FA (TOTP) globally for all users ("false" default, or "true" to require 2FA on next login)
+  HOMEPULSE_TOTP_REQUIRED: "false"
+
+  # Issuer label displayed in TOTP authenticator apps
+  HOMEPULSE_TOTP_ISSUER: "HomePulse"
+
+  # Authentication backend mode: "dynamic_security" (default) or "oidc"
+  HOMEPULSE_AUTH_MODE: "dynamic_security"
+
+  # Optional OIDC / Keycloak settings (used only when HOMEPULSE_AUTH_MODE is "oidc")
+  HOMEPULSE_OIDC_ISSUER: ""
+  HOMEPULSE_OIDC_CLIENT_ID: "homepulse"
+  HOMEPULSE_OIDC_REDIRECT_URI: ""
+  HOMEPULSE_OIDC_SCOPES: "openid profile email"
+  HOMEPULSE_OIDC_ADMIN_GROUP: "Admin"
+  HOMEPULSE_OIDC_USER_GROUP: "User"
+  HOMEPULSE_OIDC_GROUPS_CLAIM: "groups"
+  HOMEPULSE_OIDC_AUTH_REQUEST_URL: ""
+
+  # Optional Audiobookshelf integration for fhempy googlecast devices (default: disabled)
+  HOMEPULSE_ABS_ENABLED: "false"
+  HOMEPULSE_ABS_URL: ""
+  HOMEPULSE_ABS_CAST_URL: ""
+
+# Annotations to attach to the generated ConfigMap
+configMapAnnotations: {}
+
+# ------------------------------------------------------------------------------
+# Custom TLS CA Certificate for HTTPS FHEM Upstream (Optional)
+# ------------------------------------------------------------------------------
+# When your FHEM server uses HTTPS with a private / internal CA certificate
+# (and `env.FHEM_UPSTREAM_TLS_VERIFY: "true"`), provide the PEM CA bundle via ONE of:
+#   1. `fhemTls.existingSecret`    (Secret containing key `fhemTls.key`)
+#   2. `fhemTls.existingConfigMap` (ConfigMap containing key `fhemTls.key`, e.g. trust-manager bundle)
+#   3. `fhemTls.caCert`            (Inline PEM string rendered into `<fullname>-fhem-ca` ConfigMap)
+# The certificate is mounted read-only at `/etc/homepulse/tls/ca.crt` and wired to `FHEM_UPSTREAM_CA_CERT`.
+fhemTls:
+  caCert: ""
+  existingSecret: ""
+  existingConfigMap: ""
+  key: "ca.crt"
+
+# ------------------------------------------------------------------------------
+# Sensitive Configuration (Server-Side FHEM Basic Auth — Managed via Secret)
+# ------------------------------------------------------------------------------
+# Injects `Authorization: Basic <base64(user:password)>` inside NGINX when proxying
+# `/fhem` so FHEMWEB credentials are never exposed to browser JavaScript.
+secret:
+  # Specifies whether a Secret should be created by this chart (ignored if existingSecret is set or externalSecret.enabled is true)
+  create: true
+
+  # Name of an existing Kubernetes Secret containing `FHEM_BASIC_AUTH_B64`
+  existingSecret: ""
+
+  # Annotations to attach to the generated Secret
+  annotations: {}
+
+  # Mount the secret key as `/run/secrets/fhem_basic_auth` instead of injecting
+  # environment variables via `envFrom.secretRef` (recommended for maximum isolation).
+  mountAsFile: false
+  fileKey: "FHEM_BASIC_AUTH_B64"
+
+  # Sensitive environment variables placed into the chart-managed Secret.
+  # Generate FHEM_BASIC_AUTH_B64 via: printf '%s' 'fhemuser:fhempassword' | base64 -w0
+  # Optional HOMEPULSE_DYNSEC_ADMIN_USER / HOMEPULSE_DYNSEC_ADMIN_PASSWORD override
+  # the auto-wired bundled Mosquitto admin credentials for `/api/auth/change-password`.
+  data:
+    FHEM_BASIC_AUTH_B64: ""
+    HOMEPULSE_DYNSEC_ADMIN_USER: ""
+    HOMEPULSE_DYNSEC_ADMIN_PASSWORD: ""
+    # Optional static encryption key (min. 16 chars) for TOTP secrets at rest in Mosquitto
+    # (auto-generated inside Mosquitto DynSec keystore when empty)
+    HOMEPULSE_TOTP_ENCRYPTION_KEY: ""
+    # Optional Audiobookshelf per-user tokens ("user1:token1,user2:token2") and fallback API key
+    # (kept strictly server-side; alternatively mount /run/secrets/homepulse_abs_user_tokens)
+    HOMEPULSE_ABS_USER_TOKENS: ""
+    HOMEPULSE_ABS_API_KEY: ""
+
+# Self-service password-change loopback helper (`127.0.0.1:8081` -> `/api/auth/change-password`)
+authHelper:
+  # Automatically inject `HOMEPULSE_DYNSEC_ADMIN_USER` and `HOMEPULSE_DYNSEC_ADMIN_PASSWORD`
+  # from the bundled `eclipse-mosquitto` subchart Secret (`ADMIN_PASSWORD`) when enabled
+  # in `dynamic_security` mode and no explicit `secret.data.HOMEPULSE_DYNSEC_ADMIN_PASSWORD` is set.
+  autoWireBundledMosquitto: true
+
+# Optional External Secrets Operator (`ExternalSecret`) integration for HomePulse
+externalSecret:
+  enabled: false
+  apiVersion: "external-secrets.io/v1beta1"
+  annotations: {}
+  refreshInterval: "1h"
+  secretStoreRef:
+    name: ""
+    kind: ClusterSecretStore
+  targetName: ""
+  creationPolicy: Owner
+  data: []
+    # - secretKey: FHEM_BASIC_AUTH_B64
+    #   remoteRef:
+    #     key: homepulse/fhem
+    #     property: basic_auth_b64
+  dataFrom: []
+
+# ------------------------------------------------------------------------------
+# Additional Direct Environment Variables (Secrets / Downward API)
+# ------------------------------------------------------------------------------
+extraEnv: []
+  # - name: FHEM_BASIC_AUTH_B64
+  #   valueFrom:
+  #     secretKeyRef:
+  #       name: fhem-web-credentials
+  #       key: basic-auth-b64
+
+extraEnvFrom: []
+  # - secretRef:
+  #     name: homepulse-external-secrets
+  # - configMapRef:
+  #     name: homepulse-custom-config
+
+# ------------------------------------------------------------------------------
+# Service Configuration
+# ------------------------------------------------------------------------------
+service:
+  # Service type: ClusterIP, NodePort, or LoadBalancer
+  type: ClusterIP
+
+  # HTTP service port (default: 8080)
+  port: 8080
+
+  # Container target HTTP port where unprivileged NGINX listens (default: 8080)
+  targetPort: 8080
+
+  # Whether to allocate NodePorts when service.type is LoadBalancer (Kubernetes 1.24+).
+  allocateLoadBalancerNodePorts: true
+
+  # Static IP address to request when service.type is LoadBalancer (e.g., MetalLB)
+  loadBalancerIP: ""
+
+  # Optional LoadBalancer class name when service.type is LoadBalancer (e.g., "io.cilium/l2-announcer")
+  loadBalancerClass: ""
+
+  # Optional CIDR ranges allowed to access the LoadBalancer
+  loadBalancerSourceRanges: []
+    # - 192.168.1.0/24
+
+  # Optional external traffic routing policy ("Cluster" or "Local")
+  externalTrafficPolicy: ""
+
+  # Specific static NodePorts when service.type is NodePort or LoadBalancer
+  nodePorts:
+    http: ""
+
+  # Annotations to add to the Service
+  annotations: {}
+
+  # Extra ports to expose on the service
+  extraPorts: []
+
+# ------------------------------------------------------------------------------
+# Ingress Configuration
+# ------------------------------------------------------------------------------
+# Note: HomePulse proxies long-lived MQTT over WebSocket connections on `/ws`.
+# When using ingress-nginx, set proxy-read-timeout and proxy-send-timeout (e.g. "3600")
+# so idle WebSocket connections are not closed after 60 seconds.
+ingress:
+  # Enable Ingress resource for external web access
+  enabled: false
+
+  # Ingress class name (e.g. "nginx", "traefik")
+  className: ""
+
+  # Ingress annotations (e.g., cert-manager + WebSocket read/send timeouts)
+  annotations: {}
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+    # nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    # nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+
+  # Host rules
+  hosts:
+    - host: homepulse.local
+      paths:
+        - path: /
+          pathType: Prefix
+
+  # TLS configuration
+  tls: []
+    # - secretName: homepulse-tls
+    #   hosts:
+    #     - homepulse.local
+
+# ------------------------------------------------------------------------------
+# Gateway API Configuration (HTTPRoute & Gateway)
+# ------------------------------------------------------------------------------
+httpRoute:
+  # Enable HTTPRoute resource instead of or alongside Ingress
+  enabled: false
+
+  # Annotations to attach to the HTTPRoute
+  annotations: {}
+
+  # Hostnames that this HTTPRoute will match against (e.g. ["homepulse.example.com"])
+  hostnames: []
+
+  # Gateways to which this HTTPRoute attaches.
+  # If left empty and `gateway.enabled` is true, it automatically attaches to the Gateway created by this chart.
+  parentRefs: []
+    # - name: external-gateway
+    #   namespace: gateway-system
+    #   sectionName: https
+    #   port: 443
+
+  # Custom routing rules. If omitted, a default prefix ('/') rule to the HomePulse Service is generated.
+  rules: []
+
+gateway:
+  # Whether to provision a dedicated Gateway object
+  enabled: false
+
+  # Annotations to attach to the Gateway
+  annotations: {}
+
+  # GatewayClass name managing this Gateway (required if gateway.enabled is true)
+  gatewayClassName: ""
+
+  # Listeners configured on the Gateway
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Same
+
+  # Optional IP addresses or hostnames requested for the Gateway
+  addresses: []
+
+# ------------------------------------------------------------------------------
+# Network Policy Configuration
+# ------------------------------------------------------------------------------
+# NetworkPolicy controls traffic flow to and from the HomePulse frontend pods.
+# Created by default with wildcard allow-all rules so installs work out-of-the-box,
+# ready to lock down to your Ingress/Gateway controller, Mosquitto (9001), and FHEM.
+networkPolicy:
+  enabled: true
+  annotations: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - {}
+  egress:
+    - {}
+
+# ------------------------------------------------------------------------------
+# Pod Disruption Budget Configuration
+# ------------------------------------------------------------------------------
+podDisruptionBudget:
+  enabled: false
+  annotations: {}
+  minAvailable: ""
+  maxUnavailable: ""
+  unhealthyPodEvictionPolicy: ""
+
+# ------------------------------------------------------------------------------
+# Horizontal Pod Autoscaler (HPA) Configuration
+# ------------------------------------------------------------------------------
+autoscaling:
+  enabled: false
+  annotations: {}
+  minReplicas: 1
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 80
+  targetMemoryUtilizationPercentage: ""
+  customMetrics: []
+  behavior: {}
+
+# ------------------------------------------------------------------------------
+# Resource Requests and Limits
+# ------------------------------------------------------------------------------
+resources:
+  limits:
+    cpu: 200m
+    memory: 192Mi
+  requests:
+    cpu: 25m
+    memory: 48Mi
+
+# ------------------------------------------------------------------------------
+# Health Checks & Probes
+# ------------------------------------------------------------------------------
+# NGINX serves `GET /healthz` with HTTP 200 directly without hitting upstream FHEM.
+startupProbe:
+  enabled: true
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 2
+  periodSeconds: 2
+  timeoutSeconds: 3
+  failureThreshold: 15
+
+livenessProbe:
+  enabled: true
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 15
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  enabled: true
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 3
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# ------------------------------------------------------------------------------
+# Custom Volumes & Configuration Mounts
+# ------------------------------------------------------------------------------
+extraVolumes: []
+extraVolumeMounts: []
+
+# ------------------------------------------------------------------------------
+# Pod Scheduling & Node Placement
+# ------------------------------------------------------------------------------
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# ------------------------------------------------------------------------------
+# Additional Containers & Init Containers
+# ------------------------------------------------------------------------------
+initContainers: []
+extraContainers: []
+
+# ------------------------------------------------------------------------------
+# Bundled `eclipse-mosquitto` Subchart Configuration (Non-Bitnami)
+# ------------------------------------------------------------------------------
+# Deploys the official `docker.io/library/eclipse-mosquitto` container hardened for
+# the Kubernetes `restricted` Pod Security Standard (`1883:1883`, read-only rootfs)
+# and automatically executes the Kubernetes equivalent of `init-mosquitto-secrets.sh`
+# via an idempotent `init-dynamic-security` initContainer on first boot.
+eclipse-mosquitto:
+  enabled: true
+
+  # Pluggable auth mode ("dynamic_security" or "oidc") — keep aligned with `env.HOMEPULSE_AUTH_MODE`
+  authMode: "dynamic_security"
+
+  dynamicSecurity:
+    # Must match `env.HOMEPULSE_MQTT_TOPIC_PREFIX`
+    topicPrefix: "fhem"
+    adminUsername: "admin"
+    fhemClient:
+      enabled: true
+      username: "fhem"
+    init:
+      enabled: true
+      forceOverwrite: false
+      existingConfigSecret: ""
+
+  # Provide `ADMIN_PASSWORD` and `FHEM_PASSWORD` for first-boot Dynamic Security seeding
+  # via `secret.data`, `secret.existingSecret`, or `externalSecret`.
+  secret:
+    create: true
+    existingSecret: ""
+    data:
+      ADMIN_PASSWORD: ""
+      FHEM_PASSWORD: ""
+
+  externalSecret:
+    enabled: false
+
+  # Persistent volume for retained shared config (`homepulse/config/shared`) and `dynamic-security.json`
+  persistence:
+    enabled: true
+    storageClass: ""
+    size: 1Gi
+
+  # Internal ClusterIP Service (exposes 1883 and WebSockets 9001 inside the cluster)
+  service:
+    type: ClusterIP
+    mqttPort: 1883
+    websocketPort: 9001
+
+  # Enable `externalService` to expose ONLY native MQTT TCP 1883 (e.g. via MetalLB / LoadBalancer
+  # or NodePort) so an external FHEM `MQTT2_CLIENT` on your LAN can connect to Mosquitto
+  # while keeping WebSocket port 9001 private inside Kubernetes.
+  externalService:
+    enabled: false
+    type: LoadBalancer
+    mqttPort: 1883
+    loadBalancerIP: ""
+    loadBalancerSourceRanges: []
+
+  # Alternatively (or alongside `externalService`), expose native MQTT TCP 1883
+  # through Kubernetes Gateway API (`TCPRoute` and optional dedicated `Gateway`)
+  # while keeping WebSocket port 9001 private inside Kubernetes.
+  # Note: TCPRoute requires the Gateway API experimental channel CRDs (`v1alpha2`).
+  tcpRoute:
+    enabled: false
+    apiVersion: "gateway.networking.k8s.io/v1alpha2"
+    annotations: {}
+    parentRefs: []
+      # - name: external-gateway
+      #   namespace: gateway-system
+      #   sectionName: mqtt
+      #   port: 1883
+    rules: []
+
+  gateway:
+    enabled: false
+    annotations: {}
+    gatewayClassName: ""
+    listeners:
+      - name: mqtt
+        port: 1883
+        protocol: TCP
+        allowedRoutes:
+          kinds:
+            - group: gateway.networking.k8s.io
+              kind: TCPRoute
+          namespaces:
+            from: Same
+    addresses: []
+      # - type: IPAddress
+      #   value: 192.168.178.50

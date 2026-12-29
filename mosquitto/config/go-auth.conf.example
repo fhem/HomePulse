@@ -1,0 +1,34 @@
+# =============================================================================
+# mosquitto-go-auth Configuration Example for HomePulse + Keycloak (OIDC/JWT)
+# Copy to mosquitto/config/go-auth.d/go-auth.conf and adjust issuer/endpoints.
+#
+# Architecture:
+#   - `fhem` service account authenticates via local `files` backend (TCP 1883)
+#   - Browser users authenticate via Keycloak JWT (`jwt` backend over WebSockets)
+#   - JWT claims / remote HTTP ACL endpoint restrict `User` accounts strictly to
+#     their assigned devices while denying writes to `fhem/_homepulse/#`.
+# =============================================================================
+
+auth_opt_backends files,jwt
+auth_opt_check_prefix false
+auth_opt_log_level info
+auth_opt_cache true
+auth_opt_cache_reset true
+auth_opt_cache_refresh true
+auth_opt_auth_cache_seconds 60
+auth_opt_acl_cache_seconds 60
+
+# Local static credentials solely for FHEM MQTT2_CLIENT service account
+auth_opt_files_password_path /mosquitto/config/fhem.passwd
+auth_opt_files_acl_path /mosquitto/config/fhem.acl
+
+# Remote JWT / Keycloak Token Introspection & RBAC ACL Resolver
+auth_opt_jwt_mode remote
+auth_opt_jwt_host keycloak.example.net
+auth_opt_jwt_port 443
+auth_opt_jwt_with_tls true
+auth_opt_jwt_getuser_uri /realms/smarthome/protocol/openid-connect/userinfo
+auth_opt_jwt_superuser_uri /auth/mosquitto/superuser
+auth_opt_jwt_aclcheck_uri /auth/mosquitto/acl
+auth_opt_jwt_params_mode json
+auth_opt_jwt_response_mode status

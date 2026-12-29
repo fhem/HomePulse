@@ -1,0 +1,237 @@
+{{- $authMode := lower (.Values.authMode | default "dynamic_security") -}}
+{{- $hasSecret := or .Values.secret.existingSecret .Values.secret.create .Values.externalSecret.enabled -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "eclipse-mosquitto.fullname" . }}
+  labels:
+    {{- include "eclipse-mosquitto.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount | default 1 }}
+  strategy:
+    type: {{ .Values.strategy.type | default "Recreate" }}
+    {{- if and (eq (.Values.strategy.type | default "Recreate") "RollingUpdate") .Values.strategy.rollingUpdate }}
+    rollingUpdate:
+      {{- toYaml .Values.strategy.rollingUpdate | nindent 6 }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "eclipse-mosquitto.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and .Values.secret.create (not .Values.secret.existingSecret) (not .Values.externalSecret.enabled) }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "eclipse-mosquitto.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "eclipse-mosquitto.serviceAccountName" . }}
+      {{- if .Values.hostNetwork }}
+      hostNetwork: true
+      {{- end }}
+      dnsPolicy: {{ .Values.dnsPolicy | default (ternary "ClusterFirstWithHostNet" "ClusterFirst" .Values.hostNetwork) }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or (and (ne $authMode "oidc") .Values.dynamicSecurity.init.enabled) .Values.initContainers }}
+      initContainers:
+        {{- if and (ne $authMode "oidc") .Values.dynamicSecurity.init.enabled }}
+        - name: init-dynamic-security
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - /bin/sh
+            - /mosquitto/init/init-dynsec.sh
+          env:
+            - name: DYNSEC_FILE
+              value: {{ .Values.dynamicSecurity.configFile | quote }}
+            - name: FORCE_OVERWRITE
+              value: {{ ternary "true" "false" .Values.dynamicSecurity.init.forceOverwrite | quote }}
+            - name: TOPIC_PREFIX
+              value: {{ .Values.dynamicSecurity.topicPrefix | default "fhem" | quote }}
+            - name: ADMIN_USER
+              value: {{ .Values.dynamicSecurity.adminUsername | default "admin" | quote }}
+            - name: FHEM_CLIENT_ENABLED
+              value: {{ ternary "true" "false" .Values.dynamicSecurity.fhemClient.enabled | quote }}
+            - name: FHEM_USER
+              value: {{ .Values.dynamicSecurity.fhemClient.username | default "fhem" | quote }}
+            {{- if .Values.dynamicSecurity.init.existingConfigSecret }}
+            - name: PRESEEDED_DYNSEC_FILE
+              value: "/mosquitto/bootstrap-secret/dynamic-security.json"
+            {{- else if $hasSecret }}
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "eclipse-mosquitto.secretName" . }}
+                  key: {{ .Values.secret.adminPasswordKey | default "ADMIN_PASSWORD" }}
+                  optional: true
+            - name: FHEM_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "eclipse-mosquitto.secretName" . }}
+                  key: {{ .Values.secret.fhemPasswordKey | default "FHEM_PASSWORD" }}
+                  optional: true
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.dynamicSecurity.init.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /mosquitto/data
+            - name: tmp
+              mountPath: /tmp
+            - name: config
+              mountPath: /mosquitto/init/init-dynsec.sh
+              subPath: init-dynsec.sh
+              readOnly: true
+            {{- if .Values.dynamicSecurity.init.existingConfigSecret }}
+            - name: preseeded-dynsec
+              mountPath: /mosquitto/bootstrap-secret
+              readOnly: true
+            {{- end }}
+        {{- end }}
+        {{- with .Values.initContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: mosquitto
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: mqtt
+              containerPort: {{ .Values.config.mqttPort | default 1883 }}
+              protocol: TCP
+            - name: websocket
+              containerPort: {{ .Values.config.websocketPort | default 9001 }}
+              protocol: TCP
+            {{- range .Values.service.extraPorts }}
+            {{- if .name }}
+            - name: {{ .name }}
+              containerPort: {{ if .containerPort }}{{ .containerPort }}{{ else if and .targetPort (not (kindIs "string" .targetPort)) }}{{ .targetPort }}{{ else }}{{ .port }}{{ end }}
+            {{- else }}
+            - containerPort: {{ if .containerPort }}{{ .containerPort }}{{ else if and .targetPort (not (kindIs "string" .targetPort)) }}{{ .targetPort }}{{ else }}{{ .port }}{{ end }}
+            {{- end }}
+              protocol: {{ .protocol | default "TCP" }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if .Values.startupProbe.enabled }}
+          startupProbe:
+            {{- toYaml (omit .Values.startupProbe "enabled") | nindent 12 }}
+          {{- end }}
+          {{- if .Values.livenessProbe.enabled }}
+          livenessProbe:
+            {{- toYaml (omit .Values.livenessProbe "enabled") | nindent 12 }}
+          {{- end }}
+          {{- if .Values.readinessProbe.enabled }}
+          readinessProbe:
+            {{- toYaml (omit .Values.readinessProbe "enabled") | nindent 12 }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /mosquitto/config/mosquitto.conf
+              subPath: mosquitto.conf
+              readOnly: true
+            - name: data
+              mountPath: /mosquitto/data
+            - name: tmp
+              mountPath: /tmp
+            {{- if and (eq $authMode "oidc") (or .Values.oidcGoAuth.existingSecret $hasSecret) }}
+            - name: oidc-go-auth
+              mountPath: {{ .Values.oidcGoAuth.includeDir | default "/mosquitto/config/go-auth.d" }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "eclipse-mosquitto.fullname" . }}-config
+            defaultMode: 0444
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "eclipse-mosquitto.pvcName" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            {{- if .Values.tmpVolume.medium }}
+            medium: {{ .Values.tmpVolume.medium | quote }}
+            {{- end }}
+            {{- if .Values.tmpVolume.sizeLimit }}
+            sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+            {{- end }}
+        {{- if and (ne $authMode "oidc") .Values.dynamicSecurity.init.enabled .Values.dynamicSecurity.init.existingConfigSecret }}
+        - name: preseeded-dynsec
+          secret:
+            secretName: {{ .Values.dynamicSecurity.init.existingConfigSecret }}
+            items:
+              - key: {{ .Values.dynamicSecurity.init.existingConfigSecretKey | default "dynamic-security.json" }}
+                path: dynamic-security.json
+        {{- end }}
+        {{- if and (eq $authMode "oidc") (or .Values.oidcGoAuth.existingSecret $hasSecret) }}
+        - name: oidc-go-auth
+          secret:
+            secretName: {{ .Values.oidcGoAuth.existingSecret | default (include "eclipse-mosquitto.secretName" .) }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

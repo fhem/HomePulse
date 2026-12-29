@@ -1,0 +1,87 @@
+# =============================================================================
+# HomePulse Optional OIDC / Keycloak Helm Values Overlay
+#
+# Kubernetes / Helm equivalent of `deploy/docker/compose.oidc.yaml`.
+# Usage:
+#   helm upgrade --install homepulse deploy/kubernetes/charts/homepulse \
+#     --namespace homepulse \
+#     --create-namespace \
+#     -f my-values.yaml \
+#     -f deploy/kubernetes/charts/homepulse/values-oidc.yaml
+#
+# Before installing, create the `mosquitto-go-auth-secret` Secret containing
+# `go-auth.conf` (and optional `fhem.passwd` / `fhem.acl`), or switch to inline
+# `eclipse-mosquitto.secret.oidcFiles` below.
+#
+# Preserves all Kubernetes `restricted` Pod Security Standard hardening
+# (non-root execution, read-only root filesystem, dropped capabilities).
+# =============================================================================
+
+env:
+  HOMEPULSE_AUTH_MODE: "oidc"
+  # Required: Base URL of your OIDC / Keycloak realm
+  HOMEPULSE_OIDC_ISSUER: "https://auth.example.com/realms/smarthome"
+  # OIDC public PKCE client ID registered in Keycloak / your IdP
+  HOMEPULSE_OIDC_CLIENT_ID: "homepulse"
+  # Optional explicit redirect URI (defaults to window.location.origin + "/")
+  HOMEPULSE_OIDC_REDIRECT_URI: "https://homepulse.example.com/"
+  HOMEPULSE_OIDC_SCOPES: "openid profile email"
+  HOMEPULSE_OIDC_ADMIN_GROUP: "Admin"
+  HOMEPULSE_OIDC_USER_GROUP: "User"
+  HOMEPULSE_OIDC_GROUPS_CLAIM: "groups"
+  # Optional NGINX auth_request subrequest endpoint for server-side JWT validation
+  # on `/fhem` and `/ws` (e.g. "http://oauth2-proxy:4180/oauth2/auth")
+  HOMEPULSE_OIDC_AUTH_REQUEST_URL: ""
+
+eclipse-mosquitto:
+  enabled: true
+  # Disables Dynamic Security (`init-dynamic-security` initContainer) and renders
+  # `auth_plugin /mosquitto/go-auth.so` + `include_dir /mosquitto/config/go-auth.d`
+  authMode: "oidc"
+
+  # Override official eclipse-mosquitto image with mosquitto-go-auth
+  image:
+    repository: docker.io/iegomez/mosquitto-go-auth
+    tag: "3.0.0-mosquitto_2.0.18"
+    pullPolicy: IfNotPresent
+
+  oidcGoAuth:
+    pluginPath: "/mosquitto/go-auth.so"
+    includeDir: "/mosquitto/config/go-auth.d"
+    # Recommended: pre-created Secret mounted read-only at `/mosquitto/config/go-auth.d`
+    # Create via:
+    #   kubectl -n homepulse create secret generic mosquitto-go-auth-secret \
+    #     --from-file=go-auth.conf=./go-auth.conf \
+    #     --from-file=fhem.passwd=./fhem.passwd \
+    #     --from-file=fhem.acl=./fhem.acl
+    # Note: Inside `go-auth.conf`, point `auth_opt_files_password_path` and
+    # `auth_opt_files_acl_path` to `/mosquitto/config/go-auth.d/fhem.passwd` and
+    # `/mosquitto/config/go-auth.d/fhem.acl` (Mosquitto's `include_dir` only parses *.conf).
+    existingSecret: "mosquitto-go-auth-secret"
+
+  # Alternative to `oidcGoAuth.existingSecret`: set `existingSecret: ""` above and
+  # render the files directly via the chart-managed Secret:
+  # secret:
+  #   create: true
+  #   oidcFiles:
+  #     go-auth.conf: |
+  #       auth_opt_backends files,jwt
+  #       auth_opt_check_prefix false
+  #       auth_opt_log_level info
+  #       auth_opt_cache true
+  #       auth_opt_files_password_path /mosquitto/config/go-auth.d/fhem.passwd
+  #       auth_opt_files_acl_path /mosquitto/config/go-auth.d/fhem.acl
+  #       auth_opt_jwt_mode remote
+  #       auth_opt_jwt_host auth.example.com
+  #       auth_opt_jwt_port 443
+  #       auth_opt_jwt_with_tls true
+  #       auth_opt_jwt_getuser_uri /realms/smarthome/protocol/openid-connect/userinfo
+  #       auth_opt_jwt_superuser_uri /auth/mosquitto/superuser
+  #       auth_opt_jwt_aclcheck_uri /auth/mosquitto/acl
+  #       auth_opt_jwt_params_mode json
+  #       auth_opt_jwt_response_mode status
+  #     fhem.passwd: |
+  #       fhem:<hashed-password>
+  #     fhem.acl: |
+  #       user fhem
+  #       topic readwrite fhem/#

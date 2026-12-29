@@ -1,0 +1,40 @@
+{{- $authMode := lower (.Values.authMode | default "dynamic_security") -}}
+{{- $secretData := .Values.secret.data | default dict -}}
+Eclipse Mosquitto ({{ include "eclipse-mosquitto.fullname" . }}) has been deployed:
+  - Internal ClusterIP Service: {{ include "eclipse-mosquitto.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
+    - MQTT TCP Port:            {{ .Values.service.mqttPort | default 1883 }}
+    - MQTT WebSockets Port:     {{ .Values.service.websocketPort | default 9001 }}
+{{- if .Values.externalService.enabled }}
+  - External FHEM MQTT Service: {{ include "eclipse-mosquitto.fullname" . }}-external ({{ .Values.externalService.type }}, TCP {{ .Values.externalService.mqttPort | default 1883 }} only)
+{{- end }}
+{{- if .Values.tcpRoute.enabled }}
+  - Gateway API TCPRoute:       {{ include "eclipse-mosquitto.fullname" . }} (TCP {{ .Values.service.mqttPort | default 1883 }} only)
+{{- end }}
+{{- if .Values.gateway.enabled }}
+  - Gateway API Gateway:        {{ include "eclipse-mosquitto.fullname" . }} (class: {{ .Values.gateway.gatewayClassName }})
+{{- end }}
+  - Auth Mode:                  {{ $authMode }}
+{{- if eq $authMode "oidc" }}
+  - OIDC Go-Auth Plugin:        {{ .Values.oidcGoAuth.pluginPath | default "/mosquitto/go-auth.so" }} (include_dir: {{ .Values.oidcGoAuth.includeDir | default "/mosquitto/config/go-auth.d" }})
+{{- $oidcFiles := .Values.secret.oidcFiles | default dict }}
+{{- if eq .Values.image.repository "docker.io/library/eclipse-mosquitto" }}
+
+WARNING: authMode is "oidc", but image.repository is still "docker.io/library/eclipse-mosquitto".
+  The official image does not bundle mosquitto-go-auth. Override image.repository and image.tag
+  with a mosquitto-go-auth image (e.g. docker.io/iegomez/mosquitto-go-auth:3.0.0-mosquitto_2.0.18).
+{{- end }}
+{{- if and (not .Values.oidcGoAuth.existingSecret) (not .Values.secret.existingSecret) (not .Values.externalSecret.enabled) (not (index $oidcFiles "go-auth.conf")) }}
+
+WARNING: authMode is "oidc", but no go-auth.conf Secret is configured.
+  Provide `oidcGoAuth.existingSecret` (recommended) or `secret.oidcFiles["go-auth.conf"]`.
+{{- end }}
+{{- else if .Values.dynamicSecurity.init.enabled }}
+  - Dynamic Security Init:      Enabled (Admin: '{{ .Values.dynamicSecurity.adminUsername }}', FHEM bridge: '{{ .Values.dynamicSecurity.fhemClient.username }}')
+{{- end }}
+{{- if and (ne $authMode "oidc") .Values.dynamicSecurity.init.enabled (not .Values.dynamicSecurity.init.existingConfigSecret) (not .Values.secret.existingSecret) (not .Values.externalSecret.enabled) (not $secretData.ADMIN_PASSWORD) (not .Values.extraEnv) (not .Values.extraEnvFrom) }}
+
+WARNING: Mosquitto ADMIN_PASSWORD (and FHEM_PASSWORD) is not configured.
+  On an uninitialized PVC, the 'init-dynamic-security' initContainer requires initial passwords
+  to bootstrap '/mosquitto/data/dynamic-security.json'. Configure `secret.data.ADMIN_PASSWORD` and
+  `secret.data.FHEM_PASSWORD`, `secret.existingSecret`, or `externalSecret`.
+{{- end }}
